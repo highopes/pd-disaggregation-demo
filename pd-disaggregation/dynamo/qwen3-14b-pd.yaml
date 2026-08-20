@@ -26,6 +26,13 @@ spec:
       extraPodSpec:
         nodeSelector:
           kubernetes.io/hostname: csco-k8s-03
+        volumes:
+          - name: qwen3-chat-template
+            configMap:
+              name: qwen3-nothinking-chat-template
+              items:
+                - key: qwen3-chat-template.jinja
+                  path: qwen3-chat-template.jinja
         mainContainer:
           image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.2.1
           imagePullPolicy: IfNotPresent
@@ -38,6 +45,10 @@ spec:
               exec python3 -m dynamo.frontend
               --http-port 8000
               --kv-cache-block-size 128
+          volumeMounts:
+            - name: qwen3-chat-template
+              mountPath: /etc/dynamo/chat-template
+              readOnly: true
           ports:
             - name: http
               containerPort: 8000
@@ -102,6 +113,13 @@ spec:
         nodeSelector:
           kubernetes.io/hostname: csco-k8s-01
         terminationGracePeriodSeconds: 60
+        volumes:
+          - name: qwen3-chat-template
+            configMap:
+              name: qwen3-nothinking-chat-template
+              items:
+                - key: qwen3-chat-template.jinja
+                  path: qwen3-chat-template.jinja
         mainContainer:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.2.1
           imagePullPolicy: IfNotPresent
@@ -114,6 +132,7 @@ spec:
               ulimit -l unlimited && exec python3 -m dynamo.vllm
               --model Qwen/Qwen3-14B-FP8
               --served-model-name Qwen/Qwen3-14B-FP8
+              --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
               --dtype auto
               --tensor-parallel-size 1
               --gpu-memory-utilization 0.90
@@ -127,6 +146,10 @@ spec:
               --block-size 128
               --disaggregation-mode prefill
               --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+          volumeMounts:
+            - name: qwen3-chat-template
+              mountPath: /etc/dynamo/chat-template
+              readOnly: true
           startupProbe:
             httpGet:
               path: /live
@@ -188,6 +211,13 @@ spec:
         nodeSelector:
           kubernetes.io/hostname: csco-k8s-02
         terminationGracePeriodSeconds: 60
+        volumes:
+          - name: qwen3-chat-template
+            configMap:
+              name: qwen3-nothinking-chat-template
+              items:
+                - key: qwen3-chat-template.jinja
+                  path: qwen3-chat-template.jinja
         mainContainer:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.2.1
           imagePullPolicy: IfNotPresent
@@ -200,6 +230,7 @@ spec:
               ulimit -l unlimited && exec python3 -m dynamo.vllm
               --model Qwen/Qwen3-14B-FP8
               --served-model-name Qwen/Qwen3-14B-FP8
+              --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
               --dtype auto
               --tensor-parallel-size 1
               --gpu-memory-utilization 0.90
@@ -213,6 +244,10 @@ spec:
               --block-size 128
               --disaggregation-mode decode
               --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+          volumeMounts:
+            - name: qwen3-chat-template
+              mountPath: /etc/dynamo/chat-template
+              readOnly: true
           startupProbe:
             httpGet:
               path: /live

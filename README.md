@@ -241,6 +241,7 @@ Kubernetes Primary Network 仍为 ISOVALENT Cilium。Frontend 不使用 `hostNet
 | `pd-disaggregation/nexus/` | Phase 1 Nexus before/desired/final/rollback 与端口映射 |
 | `pd-disaggregation/rdma/` | Netplan、主机 QoS/PFC、`nvidia_peermem`、RDMA device plugin |
 | `pd-disaggregation/dynamo/` | Dynamo chart、values、RuntimeClass 与 Phase 1 DGD |
+| `pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml` | Qwen3 chat template ConfigMap；请求未指定时默认关闭 thinking，显式请求值仍优先 |
 | `pd-disaggregation/cilium/` | Qwen Service 与来源型 CNP |
 | `pd-disaggregation/scripts/` | Phase 1 preflight、安装辅助和验证脚本 |
 | `pd-disaggregation/evidence/` | Phase 1 最终验证与历史原始证据 |
@@ -481,8 +482,13 @@ sudo pd-disaggregation/scripts/copy-image-over-roce.sh \
 #### 5. 部署 Phase 1 DGD、Service 与 CNP
 
 ```bash
-kubectl apply --dry-run=client -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
-kubectl apply --dry-run=server -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
+kubectl apply --dry-run=client \
+  -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
+kubectl apply --dry-run=server \
+  -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
+kubectl apply -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
 kubectl apply -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
 
 kubectl apply --dry-run=server \
@@ -494,6 +500,10 @@ kubectl wait -n ai-serving --for=condition=Ready \
 ```
 
 Phase 1 DGD 的实际效果是：复用而不创建 `hf-cache-pvc`；创建一个固定 node3 的普通 Cilium Frontend Pod，以及固定 node1/node2、各请求 1 GPU + 1 `rdma/ib`、使用 hostNetwork 的 Prefill/Decode worker。Grove/KAI 根据 DGD 创建并管理 PodClique/PodGang；启动/健康端口是 19191，最长 startup 窗口约 120 分钟，用于模型首次加载。应用同名 DGD 会触发 operator reconciliation，参数变化可能重建单副本 worker 并中断服务。
+
+本拓扑不能把普通 `vllm serve` 的 `--default-chat-template-kwargs '{"enable_thinking": false}'` 原样加到 `python3 -m dynamo.vllm`：Dynamo worker 只接收 vLLM engine 参数，而 `/v1/chat/completions` 的模板渲染默认由 Dynamo Frontend 完成。仓库因此使用 Dynamo 1.2.1 支持的 `--custom-jinja-template`：ConfigMap 中的模板保持当前 Qwen3 模板不变，只在首行用 Jinja `default(false)` 为缺失的 `enable_thinking` 提供默认值。未携带 `chat_template_kwargs` 的应用会进入 no-thinking 模式；显式 `{"enable_thinking": true}` 或 `false` 仍覆盖默认值。
+
+Frontend、Prefill 与 Decode 必须挂载同一个只读 ConfigMap 并使用同一路径：两个 worker 把 custom template 路径写入模型注册卡，Frontend 会在本机重新读取该路径；任一角色缺少文件都会导致模型发现失败。现有 Cold/Warm 演示 payload 已显式携带 `enable_thinking=false`，所以模板渲染 token、payload SHA-256、KV cache key 和 KVBM block Gate 均保持不变。
 
 `frontend-service-policy.yaml` 创建或更新 `qwen-openai` NodePort 30080，并设置 `externalTrafficPolicy: Local`；同时创建 CiliumNetworkPolicy：cluster identity 可访问 8000 上的 `/v1/*`、metrics/health；host/remote-node 可访问 Frontend 动态控制端口；唯一的互联网反向代理 `192.168.200.8/32` 访问 `/v1/*` 时必须匹配既有 `vllm-api-token` Secret；其他数据中心来源可无 token 访问 `/v1/*`。policy 允许 Frontend 全部 egress。manifest 只引用 Secret，不读取或复制 Secret 值。
 
@@ -511,10 +521,11 @@ pd-disaggregation/scripts/validate-dynamo.sh
 pd-disaggregation/scripts/validate-api.sh
 EXTERNAL_CLIENT_SSH=root@192.168.160.183 \
   pd-disaggregation/scripts/validate-api.sh
+pd-disaggregation/scripts/validate-no-thinking-default.sh
 pd-disaggregation/scripts/validate-hubble-enterprise.sh
 ```
 
-这些 validator 都是只读检查或轻量 API GET，不安装组件：
+这些 validator 不安装组件；除 `validate-no-thinking-default.sh` 会发送一条 16-token 上限的短推理请求外，其余均为只读检查或轻量 API GET：
 
 | 脚本 | 它具体读取什么 | 退出 0 能说明什么 | 仍不能说明什么 |
 |---|---|---|---|
@@ -523,11 +534,12 @@ pd-disaggregation/scripts/validate-hubble-enterprise.sh
 | `validate-gdr.sh` | 两端 Pod 内新 `nvidia-smi` 与 `ucx_info -d` 的 CUDA/memory-domain/transport | NVML 和 UCX CUDA registration capability 同时可用 | 不是 CUDA buffer 跨机传输证明；还需 `ucx_perftest` |
 | `validate-dynamo.sh` | DGD、Grove objects、Pods、Services/EndpointSlice，以及 P/D/Frontend 日志中过滤后的 NIXL/UCX/routing/request 行 | 角色、服务发现和日志中存在 P/D/NIXL 证据 | grep 日志可能含历史请求；必须用 UUID 与 counters 关联新请求 |
 | `validate-api.sh` | Frontend Pod 内访问 `qwen-openai:8000/v1/models`；可选经 SSH 从 `.183` 访问 NodePort | cluster internal 和指定直连客户端分别 HTTP 200 | 未测试互联网反向代理 token；未发 chat completion |
+| `validate-no-thinking-default.sh` | ConfigMap、三角色只读挂载、两个 worker 的参数，并发送一条不含 `chat_template_kwargs` 的短 chat completion | 缺省请求得到非空正文，且无 reasoning 内容或 `<think>` 标签 | 不评估回答质量，也不替代 P/D、GDR 或 KVBM Gate |
 | `validate-hubble-enterprise.sh` | Frontend 所在节点的 CEE agent 内置 Hubble version/status，以及最近 10 分钟到 Frontend 的 HTTP flows | CEE Hubble 健康且能观察 API L7/policy | 不证明 KV 走 RDMA/GDS |
 
 `validate-dynamo.sh` 的 grep 若没有匹配会因 `set -euo pipefail` 返回非零；这通常表示没有对应日志或组件未初始化，不能简单忽略。`validate-api.sh` 未设置 `EXTERNAL_CLIENT_SSH` 时只做内部检查并以 0 退出，所以外部验收必须显式设置该变量。
 
-必须同时满足：DGD Ready；三角色节点正确；P/D Pod 中 `mlx5_0`、RDMA device、CUDA registration 可见；UCX 不含 TCP fallback；新 `nvidia-smi` 和新 PyTorch CUDA context 正常；内部和 `.183` API HTTP 200；Hubble health OK。真正的 GDR 强证据还需在维护窗口执行本文[技术演示](#engineering-demo)中的 CUDA-memory `ucx_perftest`，并用同一请求 UUID、NIXL metrics 和 NIC/Nexus counters 交叉证明真实 P→D。
+必须同时满足：DGD Ready；三角色节点正确；P/D Pod 中 `mlx5_0`、RDMA device、CUDA registration 可见；UCX 不含 TCP fallback；新 `nvidia-smi` 和新 PyTorch CUDA context 正常；内部和 `.183` API HTTP 200；省略 `chat_template_kwargs` 的请求没有 reasoning 或 `<think>`；Hubble health OK。真正的 GDR 强证据还需在维护窗口执行本文[技术演示](#engineering-demo)中的 CUDA-memory `ucx_perftest`，并用同一请求 UUID、NIXL metrics 和 NIC/Nexus counters 交叉证明真实 P→D。
 
 <a id="install-phase2"></a>
 
@@ -802,14 +814,18 @@ kubectl delete pod -n ai-serving phase2-gds-runtime-probe
 
 ```bash
 kubectl apply --dry-run=client \
+  -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 kubectl apply --dry-run=server \
+  -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 ```
 
-确认权重仍为 `Qwen/Qwen3-14B-FP8`、context=39,168、BF16 KV、Triton attention、P/D placement 与 UCX 参数；确认 Frontend `--kv-cache-block-size 256`、Prefill/Decode `--block-size 256`，Prefill KVBM transfer 为 concurrency=4/batch=40，并含 7 GB disk cache、GDS env/device 与 `/mnt/dynamo-g4` hostPath。然后：
+确认权重仍为 `Qwen/Qwen3-14B-FP8`、context=39,168、BF16 KV、Triton attention、P/D placement 与 UCX 参数；确认 Frontend `--kv-cache-block-size 256`、Prefill/Decode `--block-size 256`，三角色都挂载同一个只读 no-thinking template，Prefill KVBM transfer 为 concurrency=4/batch=40，并含 7 GB disk cache、GDS env/device 与 `/mnt/dynamo-g4` hostPath。然后：
 
 ```bash
+kubectl apply \
+  -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
 kubectl apply \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 kubectl wait -n ai-serving --for=condition=Ready \
@@ -817,9 +833,10 @@ kubectl wait -n ai-serving --for=condition=Ready \
 
 pd-disaggregation/phase2/scripts/validate-nfs-rdma.sh
 pd-disaggregation/phase2/scripts/validate-gds.sh
+pd-disaggregation/scripts/validate-no-thinking-default.sh
 ```
 
-应用该 DGD 会更新三个组件的 block size，并把 Prefill/node1 从单独 `NixlConnector` 改为 `PdConnector`，内部串联 `DynamoConnector`（KVBM）与 `NixlConnector`（P→D）。它新增 `/mnt/dynamo-g4` hostPath、只读 `/run/udev`、`NVIDIA_GDS=enabled`、7 GB disk cache、300 秒 KVBM init timeout 和 6880 metrics；Decode 仍只使用 NIXL。等待全部新 Pod Ready，并检查 Prefill 日志为 `num_device_blocks=153, page_size=256, dtype_width_bytes=2`、`inner_dim=1024` 和 `max_concurrent_transfers=4/max_transfer_batch_size=40`。
+应用该 DGD 会更新三个组件的 block size，并把 Prefill/node1 从单独 `NixlConnector` 改为 `PdConnector`，内部串联 `DynamoConnector`（KVBM）与 `NixlConnector`（P→D）。它为 Frontend 和两个 worker 挂载同一个只读 no-thinking template；另新增 `/mnt/dynamo-g4` hostPath、只读 `/run/udev`、`NVIDIA_GDS=enabled`、7 GB disk cache、300 秒 KVBM init timeout 和 6880 metrics；Decode 仍只使用 NIXL。等待全部新 Pod Ready，并检查 Prefill 日志为 `num_device_blocks=153, page_size=256, dtype_width_bytes=2`、`inner_dim=1024` 和 `max_concurrent_transfers=4/max_transfer_batch_size=40`。
 
 三个 validator 的行为不同：
 
@@ -1201,7 +1218,7 @@ pd-disaggregation/phase2/scripts/rollback-phase2.sh --execute
 
 脚本顺序：
 
-1. 应用 Phase 2 discovery 时保存的 latest repo baseline DGD，等待 Prefill、Decode 与 DGD Ready。
+1. 应用 no-thinking template 和仓库当前 latest Phase 1 baseline DGD，等待 Prefill、Decode 与 DGD Ready。
 2. 在新 worker 中执行 NVML 与新 PyTorch CUDA context canary。
 3. 停 node1 NFS/RDMA client，再删除 node1↔node3 专用 ToS 和 Phase 2 units。
 4. node3 停 export/listener，确认无 client/open user 后卸载 `/dev/ram0` ext4、释放 `brd`，再删除 ToS 和 units。
@@ -1222,6 +1239,7 @@ Phase 2 没有 Nexus write，因此交换机 rollback 是 no-op；不得删除�
 
 ```bash
 kubectl delete -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
+kubectl delete -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
 kubectl delete -f pd-disaggregation/cilium/frontend-service-policy.yaml
 helm uninstall dynamo-platform -n dynamo-system
 kubectl delete -f pd-disaggregation/rdma/rdma-shared-device-plugin.yaml

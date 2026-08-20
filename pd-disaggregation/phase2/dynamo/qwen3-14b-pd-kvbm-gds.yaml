@@ -21,6 +21,13 @@ spec:
         spec:
           nodeSelector:
             kubernetes.io/hostname: csco-k8s-03
+          volumes:
+            - name: qwen3-chat-template
+              configMap:
+                name: qwen3-nothinking-chat-template
+                items:
+                  - key: qwen3-chat-template.jinja
+                    path: qwen3-chat-template.jinja
           containers:
             - name: main
               image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.2.1
@@ -37,6 +44,10 @@ spec:
                   value: "300"
                 - name: DYN_TCP_REQUEST_TIMEOUT
                   value: "300"
+              volumeMounts:
+                - name: qwen3-chat-template
+                  mountPath: /etc/dynamo/chat-template
+                  readOnly: true
               ports:
                 - name: http
                   containerPort: 8000
@@ -58,6 +69,13 @@ spec:
           nodeSelector:
             kubernetes.io/hostname: csco-k8s-02
           terminationGracePeriodSeconds: 60
+          volumes:
+            - name: qwen3-chat-template
+              configMap:
+                name: qwen3-nothinking-chat-template
+                items:
+                  - key: qwen3-chat-template.jinja
+                    path: qwen3-chat-template.jinja
           containers:
             - name: main
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.2.1
@@ -69,6 +87,7 @@ spec:
                   ulimit -l unlimited && exec python3 -m dynamo.vllm
                   --model Qwen/Qwen3-14B-FP8
                   --served-model-name Qwen/Qwen3-14B-FP8
+                  --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
                   --dtype auto
                   --tensor-parallel-size 1
                   --gpu-memory-utilization 0.985
@@ -123,6 +142,9 @@ spec:
               volumeMounts:
                 - name: hf-cache-pvc
                   mountPath: /root/.cache/huggingface
+                - name: qwen3-chat-template
+                  mountPath: /etc/dynamo/chat-template
+                  readOnly: true
               startupProbe:
                 httpGet: {path: /live, port: 19191}
                 timeoutSeconds: 5
@@ -160,6 +182,12 @@ spec:
             - name: hf-cache-pvc
               persistentVolumeClaim:
                 claimName: hf-cache-pvc
+            - name: qwen3-chat-template
+              configMap:
+                name: qwen3-nothinking-chat-template
+                items:
+                  - key: qwen3-chat-template.jinja
+                    path: qwen3-chat-template.jinja
             - name: remote-kv
               hostPath:
                 path: /mnt/dynamo-g4
@@ -179,6 +207,7 @@ spec:
                   ulimit -l unlimited && exec python3 -m dynamo.vllm
                   --model Qwen/Qwen3-14B-FP8
                   --served-model-name Qwen/Qwen3-14B-FP8
+                  --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
                   --dtype auto
                   --tensor-parallel-size 1
                   --gpu-memory-utilization 0.985
@@ -261,6 +290,9 @@ spec:
               volumeMounts:
                 - name: hf-cache-pvc
                   mountPath: /root/.cache/huggingface
+                - name: qwen3-chat-template
+                  mountPath: /etc/dynamo/chat-template
+                  readOnly: true
                 - name: remote-kv
                   mountPath: /mnt/dynamo-g4
                   mountPropagation: HostToContainer
