@@ -76,6 +76,9 @@ spec:
                 items:
                   - key: qwen3-chat-template.jinja
                     path: qwen3-chat-template.jinja
+            - name: roce-gid-guard
+              configMap:
+                name: roce-gid-guard
           containers:
             - name: main
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.2.1
@@ -84,7 +87,8 @@ spec:
               command: ["/bin/sh", "-c"]
               args:
                 - >-
-                  ulimit -l unlimited && exec python3 -m dynamo.vllm
+                  ulimit -l unlimited && exec sh /opt/roce-gid-guard/roce-gid-guard.sh run
+                  python3 -m dynamo.vllm
                   --model Qwen/Qwen3-14B-FP8
                   --served-model-name Qwen/Qwen3-14B-FP8
                   --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
@@ -110,8 +114,10 @@ spec:
                   value: mlx5_0:1
                 - name: UCX_IB_ADDR_TYPE
                   value: eth
+                # roce-gid-guard exports the index resolved at start; auto is
+                # only used by kubectl exec diagnostics such as ucx_perftest.
                 - name: UCX_IB_GID_INDEX
-                  value: "3"
+                  value: auto
                 - name: UCX_IB_TRAFFIC_CLASS
                   value: "106"
                 - name: UCX_RNDV_SCHEME
@@ -145,13 +151,17 @@ spec:
                 - name: qwen3-chat-template
                   mountPath: /etc/dynamo/chat-template
                   readOnly: true
+                - name: roce-gid-guard
+                  mountPath: /opt/roce-gid-guard
+                  readOnly: true
               startupProbe:
                 httpGet: {path: /live, port: 19191}
                 timeoutSeconds: 5
                 periodSeconds: 10
                 failureThreshold: 720
               livenessProbe:
-                httpGet: {path: /live, port: 19191}
+                exec:
+                  command: ["/bin/sh", "/opt/roce-gid-guard/roce-gid-guard.sh", "live"]
                 timeoutSeconds: 4
                 periodSeconds: 5
                 failureThreshold: 1
@@ -196,6 +206,9 @@ spec:
               hostPath:
                 path: /run/udev
                 type: Directory
+            - name: roce-gid-guard
+              configMap:
+                name: roce-gid-guard
           containers:
             - name: main
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.2.1
@@ -204,7 +217,8 @@ spec:
               command: ["/bin/sh", "-c"]
               args:
                 - >-
-                  ulimit -l unlimited && exec python3 -m dynamo.vllm
+                  ulimit -l unlimited && exec sh /opt/roce-gid-guard/roce-gid-guard.sh run
+                  python3 -m dynamo.vllm
                   --model Qwen/Qwen3-14B-FP8
                   --served-model-name Qwen/Qwen3-14B-FP8
                   --custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja
@@ -230,8 +244,10 @@ spec:
                   value: mlx5_0:1
                 - name: UCX_IB_ADDR_TYPE
                   value: eth
+                # roce-gid-guard exports the index resolved at start; auto is
+                # only used by kubectl exec diagnostics such as ucx_perftest.
                 - name: UCX_IB_GID_INDEX
-                  value: "3"
+                  value: auto
                 - name: UCX_IB_TRAFFIC_CLASS
                   value: "106"
                 - name: UCX_RNDV_SCHEME
@@ -299,13 +315,17 @@ spec:
                 - name: udev
                   mountPath: /run/udev
                   readOnly: true
+                - name: roce-gid-guard
+                  mountPath: /opt/roce-gid-guard
+                  readOnly: true
               startupProbe:
                 httpGet: {path: /live, port: 19191}
                 timeoutSeconds: 5
                 periodSeconds: 10
                 failureThreshold: 720
               livenessProbe:
-                httpGet: {path: /live, port: 19191}
+                exec:
+                  command: ["/bin/sh", "/opt/roce-gid-guard/roce-gid-guard.sh", "live"]
                 timeoutSeconds: 4
                 periodSeconds: 5
                 failureThreshold: 1

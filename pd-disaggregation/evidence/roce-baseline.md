@@ -7,7 +7,7 @@
 - 双向普通 ICMP：各 3/3 成功，0% loss，平均 RTT 约 0.27–0.37 ms。
 - 双向 `8972` byte、DF ICMP：各 3/3 成功，0% loss。
 - 两端 netdev MTU 9000；Nexus 物理端口与 no-drop queue MTU 9216。
-- IPv4 RoCEv2 GID 位于 `mlx5_0` port 1、GID index 3。
+- IPv4 RoCEv2 GID 位于 `mlx5_0` port 1、GID index 3。（这是当时的 index，不是固定值：2026-11-27 网卡闪断后变为 4。复测时用 `roce-gid-guard status` 或 `/sys/class/infiniband/mlx5_0/ports/1/gid_attrs/types/*` 确认当前 index，再填入 `ib_write_bw -x`；见 [roce-gid-shift-20261127.md](roce-gid-shift-20261127.md)。）
 
 以上是 MTU 分层改进前的历史基准。最终配置已收紧为：ConnectX-7
 netdev 4200、Nexus RoCE no-drop qos-group 3 为 4200、Nexus 端口/default

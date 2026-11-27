@@ -14,6 +14,8 @@ for role in prefill decode; do
     ls -l /dev/infiniband
     env | grep "^UCX_" | sort
   '
+  # The worker process uses the GID index resolved at start, not the container env value.
+  kubectl exec -n "$namespace" "$pod" -- sh /opt/roce-gid-guard/roce-gid-guard.sh status
 done
 
 kubectl get pod -n "$namespace" -l "$selector" -o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,HOST_NETWORK:.spec.hostNetwork,IP:.status.podIP'

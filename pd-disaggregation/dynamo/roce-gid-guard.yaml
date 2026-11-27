@@ -1,0 +1,154 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: roce-gid-guard
+  namespace: ai-serving
+  labels:
+    app.kubernetes.io/name: roce-gid-guard
+    app.kubernetes.io/part-of: dynamo-phase2
+data:
+  roce-gid-guard.sh: |
+    #!/bin/sh
+    # roce-gid-guard: keep the Prefill/Decode UCX on the current RoCE v2 IPv4 GID.
+    #
+    # After a RoCE link flap the kernel re-adds the IPv4 GIDs. A running worker
+    # still references its old RoCE v2 entry, so that slot cannot be reused and
+    # the address lands in another index (2026-11-27: index 3 -> 4 on node1 and
+    # node2). A fixed UCX_IB_GID_INDEX then points at an empty entry and
+    # NIXL/UCX loses RDMA, while Dynamo /live still reports ready.
+    #
+    #   run CMD...  Resolve the lowest-index RoCE v2 IPv4 GID of UCX_NET_DEVICES
+    #               (first entry, default mlx5_0:1), record it, export
+    #               UCX_IB_GID_INDEX and exec CMD. Waits up to WAIT seconds for
+    #               the link/address; exits 1 if no such GID appears.
+    #   live        Liveness probe: fails once the recorded GID entry has been
+    #               missing or different for GRACE seconds (kubelet restarts the
+    #               container, which resolves again); otherwise checks Dynamo /live.
+    #   status      Read-only check for validate-roce.sh and troubleshooting.
+    set -u
+    STATE=${ROCE_GID_GUARD_STATE:-/tmp/roce-gid-guard.state}
+    GRACE=${ROCE_GID_GUARD_GRACE_SECONDS:-20}
+    WAIT=${ROCE_GID_GUARD_WAIT_SECONDS:-600}
+    SYSFS=${ROCE_GID_GUARD_SYSFS:-/sys/class/infiniband}
+    LIVE_URL=${ROCE_GID_GUARD_LIVE_URL:-http://127.0.0.1:${DYN_SYSTEM_PORT:-19191}/live}
+    V4=0000:0000:0000:0000:0000:ffff:
+
+    log() { echo "[roce-gid-guard] $*" >&2; }
+
+    target() {
+      d=${UCX_NET_DEVICES:-mlx5_0:1}
+      d=${d%%,*}
+      DEV=${d%%:*}
+      PORT=1
+      case $d in *:*) PORT=${d#*:} ;; esac
+      DIR=$SYSFS/$DEV/ports/$PORT
+    }
+
+    # entry N: read GID and type of index N into G and T
+    entry() {
+      G= T=
+      { read -r G < "$DIR/gids/$1"; } 2>/dev/null || return 1
+      { read -r T < "$DIR/gid_attrs/types/$1"; } 2>/dev/null || T=
+      return 0
+    }
+
+    valid() {
+      entry "$1" && [ "$G" = "$2" ] && [ "$T" = "RoCE v2" ]
+    }
+
+    find_v4() {
+      IDX= GID=
+      [ -d "$DIR/gids" ] || return 1
+      i=0
+      while [ -e "$DIR/gids/$i" ]; do
+        if entry "$i" && [ "$T" = "RoCE v2" ]; then
+          case $G in
+            "$V4"*) IDX=$i GID=$G; return 0 ;;
+          esac
+        fi
+        i=$((i + 1))
+      done
+      return 1
+    }
+
+    ipv4() {
+      h=${1#"$V4"}
+      a=${h%%:*} b=${h#*:}
+      printf '%d.%d.%d.%d' "0x${a%??}" "0x${a#??}" "0x${b%??}" "0x${b#??}"
+    }
+
+    run() {
+      target
+      start=$(date +%s) next=0
+      while ! find_v4; do
+        now=$(date +%s)
+        if [ $((now - start)) -ge "$WAIT" ]; then
+          log "FAIL: no RoCE v2 IPv4 GID on $DEV:$PORT after ${WAIT}s"
+          exit 1
+        fi
+        if [ "$now" -ge "$next" ]; then
+          log "waiting for a RoCE v2 IPv4 GID on $DEV:$PORT (link down or address missing)"
+          next=$((now + 60))
+        fi
+        sleep 5
+      done
+      printf '%s %s %s %s\n' "$IDX" "$GID" "$DEV" "$PORT" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE" || exit 1
+      rm -f "$STATE.bad"
+      log "$DEV:$PORT RoCE v2 IPv4 GID index $IDX ($(ipv4 "$GID")); UCX_IB_GID_INDEX ${UCX_IB_GID_INDEX:-<unset>} -> $IDX"
+      export UCX_IB_GID_INDEX="$IDX"
+      [ "$#" -gt 0 ] || exit 0
+      exec "$@"
+    }
+
+    live() {
+      if [ -r "$STATE" ]; then
+        read -r s_idx s_gid DEV PORT < "$STATE"
+        DIR=$SYSFS/$DEV/ports/$PORT
+        if valid "$s_idx" "$s_gid"; then
+          [ ! -e "$STATE.bad" ] || rm -f "$STATE.bad"
+        else
+          now=$(date +%s) since=
+          [ -r "$STATE.bad" ] && read -r since < "$STATE.bad"
+          [ -n "$since" ] || { since=$now; echo "$now" > "$STATE.bad"; }
+          if [ $((now - since)) -ge "$GRACE" ]; then
+            echo "[roce-gid-guard] FAIL: $DEV:$PORT GID index $s_idx is no longer $s_gid/RoCE v2 (now ${G:-<none>}/${T:-<none>}) for $((now - since))s; restart to resolve the current RoCE v2 GID"
+            exit 1
+          fi
+          echo "[roce-gid-guard] WARN: $DEV:$PORT GID index $s_idx changed; liveness fails after ${GRACE}s"
+        fi
+      fi
+      exec curl -fsS -o /dev/null -m 3 "$LIVE_URL"
+    }
+
+    status() {
+      target
+      echo "configured: UCX_NET_DEVICES=${UCX_NET_DEVICES:-<unset>} UCX_IB_GID_INDEX=${UCX_IB_GID_INDEX:-<unset>}"
+      if find_v4; then
+        echo "current: $DEV:$PORT RoCE v2 IPv4 GID index $IDX ($(ipv4 "$GID"))"
+      else
+        echo "current: no RoCE v2 IPv4 GID on $DEV:$PORT"
+      fi
+      if [ ! -r "$STATE" ]; then
+        echo "worker: no $STATE (worker was not started through roce-gid-guard)"
+        echo "RESULT: UNGUARDED"
+        return 1
+      fi
+      read -r s_idx s_gid DEV PORT < "$STATE"
+      DIR=$SYSFS/$DEV/ports/$PORT
+      echo "worker: started with UCX_IB_GID_INDEX=$s_idx ($(ipv4 "$s_gid")) on $DEV:$PORT"
+      if valid "$s_idx" "$s_gid"; then
+        echo "RESULT: OK"
+      else
+        echo "RESULT: MISMATCH (index $s_idx is now ${G:-<none>}/${T:-<none>}; liveness restarts the worker after ${GRACE}s)"
+        return 1
+      fi
+    }
+
+    cmd=${1:-}
+    [ "$#" -eq 0 ] || shift
+    case $cmd in
+      run) run "$@" ;;
+      live) live ;;
+      status) status ;;
+      *) echo "usage: $0 run CMD... | live | status" >&2; exit 2 ;;
+    esac

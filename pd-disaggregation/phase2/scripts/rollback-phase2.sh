@@ -6,6 +6,7 @@ PHASE2_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 REPO_ROOT=$(cd -- "$PHASE2_DIR/../.." && pwd)
 BASELINE="$REPO_ROOT/pd-disaggregation/dynamo/qwen3-14b-pd.yaml"
 CHAT_TEMPLATE="$REPO_ROOT/pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml"
+GID_GUARD="$REPO_ROOT/pd-disaggregation/dynamo/roce-gid-guard.yaml"
 MODE="${1:---dry-run}"
 
 [[ "$MODE" == --dry-run || "$MODE" == --execute ]] || {
@@ -14,16 +15,19 @@ MODE="${1:---dry-run}"
 }
 [[ -f "$BASELINE" ]] || { echo "FAIL: baseline manifest absent" >&2; exit 1; }
 [[ -f "$CHAT_TEMPLATE" ]] || { echo "FAIL: chat-template manifest absent" >&2; exit 1; }
+[[ -f "$GID_GUARD" ]] || { echo "FAIL: roce-gid-guard manifest absent" >&2; exit 1; }
 grep -Fq -- '--max-model-len 40960' "$BASELINE" || { echo "FAIL: baseline is not 40K" >&2; exit 1; }
 grep -Fq -- '--kv-cache-dtype fp8' "$BASELINE" || { echo "FAIL: baseline is not FP8 KV" >&2; exit 1; }
 [[ $(grep -Fc -- '--custom-jinja-template /etc/dynamo/chat-template/qwen3-chat-template.jinja' "$BASELINE") -eq 2 ]] \
   || { echo "FAIL: baseline does not configure both workers for default no-thinking" >&2; exit 1; }
+[[ $(grep -Fc -- 'exec sh /opt/roce-gid-guard/roce-gid-guard.sh run' "$BASELINE") -eq 2 ]] \
+  || { echo "FAIL: baseline does not start both workers through roce-gid-guard" >&2; exit 1; }
 
 if [[ "$MODE" == --dry-run ]]; then
   cat <<EOF
 PASS: rollback preconditions verified
 DRY-RUN order:
-1. kubectl apply no-thinking template and latest 40K/FP8 baseline: $CHAT_TEMPLATE, $BASELINE
+1. kubectl apply no-thinking template, RoCE GID guard and latest 40K/FP8 baseline: $CHAT_TEMPLATE, $GID_GUARD, $BASELINE
 2. wait DGD Ready and verify new NVML/CUDA processes
 3. stop/disable node1 Phase 2 mount and endpoint-specific ToS unit
 4. stop/disable node3 NFS/RDMA, RAM storage and endpoint-specific ToS units
@@ -35,6 +39,7 @@ EOF
 fi
 
 kubectl apply -f "$CHAT_TEMPLATE"
+kubectl apply -f "$GID_GUARD"
 kubectl apply -f "$BASELINE"
 kubectl -n ai-serving wait --for=condition=Ready dynamographdeployment/qwen3-14b-pd --timeout=30m
 kubectl -n ai-serving wait --for=condition=Ready pod -l app=dynamo-qwen-prefill --timeout=30m

@@ -242,6 +242,7 @@ Kubernetes Primary Network 仍为 ISOVALENT Cilium。Frontend 不使用 `hostNet
 | `pd-disaggregation/rdma/` | Netplan、主机 QoS/PFC、`nvidia_peermem`、RDMA device plugin |
 | `pd-disaggregation/dynamo/` | Dynamo chart、values、RuntimeClass 与 Phase 1 DGD |
 | `pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml` | Qwen3 chat template ConfigMap；请求未指定时默认关闭 thinking，显式请求值仍优先 |
+| `pd-disaggregation/dynamo/roce-gid-guard.yaml` | Prefill/Decode 共用的 RoCE GID 守护 ConfigMap：启动时解析当前 RoCE v2 IPv4 GID index，GID 失效时让 liveness 重启 worker；见[RoCE GID 守护](#roce-gid-guard) |
 | `pd-disaggregation/cilium/` | Qwen Service 与来源型 CNP |
 | `pd-disaggregation/scripts/` | Phase 1 preflight、安装辅助和验证脚本 |
 | `pd-disaggregation/evidence/` | Phase 1 最终验证与历史原始证据 |
@@ -484,11 +485,14 @@ sudo pd-disaggregation/scripts/copy-image-over-roce.sh \
 ```bash
 kubectl apply --dry-run=client \
   -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/roce-gid-guard.yaml \
   -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
 kubectl apply --dry-run=server \
   -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/roce-gid-guard.yaml \
   -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
 kubectl apply -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
+kubectl apply -f pd-disaggregation/dynamo/roce-gid-guard.yaml
 kubectl apply -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
 
 kubectl apply --dry-run=server \
@@ -507,7 +511,7 @@ Frontend、Prefill 与 Decode 必须挂载同一个只读 ConfigMap 并使用同
 
 `frontend-service-policy.yaml` 创建或更新 `qwen-openai` NodePort 30080，并设置 `externalTrafficPolicy: Local`；同时创建 CiliumNetworkPolicy：cluster identity 可访问 8000 上的 `/v1/*`、metrics/health；host/remote-node 可访问 Frontend 动态控制端口；唯一的互联网反向代理 `192.168.200.8/32` 访问 `/v1/*` 时必须匹配既有 `vllm-api-token` Secret；其他数据中心来源可无 token 访问 `/v1/*`。policy 允许 Frontend 全部 egress。manifest 只引用 Secret，不读取或复制 Secret 值。
 
-Phase 1 关键参数不得在 P/D 两端漂移：同一模型、dtype、TP、block size、40,960 max model length、FP8 KV、`NixlConnector/kv_both`；`gpu-memory-utilization=0.90`、`max-num-seqs=1`、`--no-enable-prefix-caching`。UCX 固定 `rc_x,rc,cuda_copy,cuda_ipc`、`mlx5_0:1`、GID 3、traffic class 106，transport list 不含 `tcp`。
+Phase 1 关键参数不得在 P/D 两端漂移：同一模型、dtype、TP、block size、40,960 max model length、FP8 KV、`NixlConnector/kv_both`；`gpu-memory-utilization=0.90`、`max-num-seqs=1`、`--no-enable-prefix-caching`。UCX 固定 `rc_x,rc,cuda_copy,cuda_ipc`、`mlx5_0:1`、traffic class 106，transport list 不含 `tcp`。GID index 不写死：两个 worker 经 `roce-gid-guard` 启动，由它解析 `mlx5_0:1` 当前的 RoCE v2 IPv4 GID 并导出 `UCX_IB_GID_INDEX`；DGD 中该变量为 `auto`，只供 `kubectl exec` 诊断（如 `ucx_perftest`）使用。原因与运维方法见[RoCE GID 守护](#roce-gid-guard)。
 
 Frontend 固定 node3，Prefill 固定 node1，Decode 固定 node2。`qwen-openai` 使用 `externalTrafficPolicy: Local`，因此 F5/客户端只应访问实际承载 Frontend 的 `192.168.160.113:30080`。互联网反向代理来源必须匹配既有 Secret 引用的 Authorization header；数据中心直连 `.183` 按设计无需 token。不要读取 Secret 来做本文测试。
 
@@ -530,7 +534,7 @@ pd-disaggregation/scripts/validate-hubble-enterprise.sh
 | 脚本 | 它具体读取什么 | 退出 0 能说明什么 | 仍不能说明什么 |
 |---|---|---|---|
 | `preflight.sh` | Helm release、平台/插件 Pods、node allocatable、RuntimeClass、CRD、PVC | Phase 1 Kubernetes 依赖齐全 | 不证明网络或推理数据面 |
-| `validate-roce.sh` | P/D Pod 内 IP/RDMA link、`ibv_devinfo`、`/dev/infiniband`、`UCX_*`；最后列 placement/hostNetwork | 两端容器看得到预期 RDMA device 与 UCX 约束 | 不主动发流量，也不读取 Nexus counters |
+| `validate-roce.sh` | P/D Pod 内 IP/RDMA link、`ibv_devinfo`、`/dev/infiniband`、`UCX_*`、`roce-gid-guard status`；最后列 placement/hostNetwork | 两端容器看得到预期 RDMA device 与 UCX 约束，且 worker 启动时使用的 GID 仍有效（`RESULT: OK`，否则退出非 0） | 不主动发流量，也不读取 Nexus counters |
 | `validate-gdr.sh` | 两端 Pod 内新 `nvidia-smi` 与 `ucx_info -d` 的 CUDA/memory-domain/transport | NVML 和 UCX CUDA registration capability 同时可用 | 不是 CUDA buffer 跨机传输证明；还需 `ucx_perftest` |
 | `validate-dynamo.sh` | DGD、Grove objects、Pods、Services/EndpointSlice，以及 P/D/Frontend 日志中过滤后的 NIXL/UCX/routing/request 行 | 角色、服务发现和日志中存在 P/D/NIXL 证据 | grep 日志可能含历史请求；必须用 UUID 与 counters 关联新请求 |
 | `validate-api.sh` | Frontend Pod 内访问 `qwen-openai:8000/v1/models`；可选经 SSH 从 `.183` 访问 NodePort | cluster internal 和指定直连客户端分别 HTTP 200 | 未测试互联网反向代理 token；未发 chat completion |
@@ -815,17 +819,21 @@ kubectl delete pod -n ai-serving phase2-gds-runtime-probe
 ```bash
 kubectl apply --dry-run=client \
   -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/roce-gid-guard.yaml \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 kubectl apply --dry-run=server \
   -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml \
+  -f pd-disaggregation/dynamo/roce-gid-guard.yaml \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 ```
 
-确认权重仍为 `Qwen/Qwen3-14B-FP8`、context=39,168、BF16 KV、Triton attention、P/D placement 与 UCX 参数；确认 Frontend `--kv-cache-block-size 256`、Prefill/Decode `--block-size 256`，三角色都挂载同一个只读 no-thinking template，Prefill KVBM transfer 为 concurrency=4/batch=40，并含 7 GB disk cache、GDS env/device 与 `/mnt/dynamo-g4` hostPath。然后：
+确认权重仍为 `Qwen/Qwen3-14B-FP8`、context=39,168、BF16 KV、Triton attention、P/D placement 与 UCX 参数（两个 worker 经 `roce-gid-guard run` 启动、liveness 为 `roce-gid-guard live`）；确认 Frontend `--kv-cache-block-size 256`、Prefill/Decode `--block-size 256`，三角色都挂载同一个只读 no-thinking template，Prefill KVBM transfer 为 concurrency=4/batch=40，并含 7 GB disk cache、GDS env/device 与 `/mnt/dynamo-g4` hostPath。然后：
 
 ```bash
 kubectl apply \
   -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
+kubectl apply \
+  -f pd-disaggregation/dynamo/roce-gid-guard.yaml
 kubectl apply \
   -f pd-disaggregation/phase2/dynamo/qwen3-14b-pd-kvbm-gds.yaml
 kubectl wait -n ai-serving --for=condition=Ready \
@@ -982,7 +990,7 @@ pd-disaggregation/scripts/validate-roce.sh |& tee "$evidence_dir/05-roce.txt"
 pd-disaggregation/scripts/validate-gdr.sh |& tee "$evidence_dir/06-gdr.txt"
 ```
 
-期望：`mlx5_0:1`、Ethernet、active MTU 4096、GID 3、traffic class 106；UCX `rc_x,rc,cuda_copy,cuda_ipc` 且无 TCP；mlx5 memory domain 支持 CUDA registration/cache；Pod 内新 NVML/CUDA 成功。
+期望：`mlx5_0:1`、Ethernet、active MTU 4096、traffic class 106；两端 `roce-gid-guard status` 为 `RESULT: OK`（GID index 由守护在启动时解析，2026-11-27 起两端均为 4，不再要求固定为 3）；UCX `rc_x,rc,cuda_copy,cuda_ipc` 且无 TCP；mlx5 memory domain 支持 CUDA registration/cache；Pod 内新 NVML/CUDA 成功。
 
 主动 CUDA-memory UCX 测试会占用两张 GPU。终端 A：
 
@@ -1161,6 +1169,38 @@ pd-disaggregation/phase2/scripts/demo-phase2.sh --evidence "$validated_run"
 - 证据目录使用 `umask 077`，提交前搜索 token、password、Authorization 和私钥特征。
 - Demo 脚本默认运行新的三请求完整 Gate；管理层现场若要避免 near-40K 负载，应显式使用刚生成且已经 PASS 的 `--evidence`，不得复放旧 128/64 evidence。
 
+<a id="roce-gid-guard"></a>
+
+### RoCE GID 守护
+
+RoCE 网卡闪断（link down/up）后，内核会重新加入 IPv4 GID。运行中的 worker 仍引用原来的 RoCE v2 条目，该槽位暂时不能复用，新条目只能写入其他 index。2026-11-27 10:23 node1、node2 的 `mlx5_0` 同时闪断后，RoCE v2 IPv4 GID 从 index 3 移到 4（详见 [roce-gid-shift-20261127.md](pd-disaggregation/evidence/roce-gid-shift-20261127.md)）。写死 `UCX_IB_GID_INDEX=3` 时，UCX 报 `invalid gid[3]`，Decode 的 KV 传输全部失败（`NIXL_ERR_REMOTE_DISCONNECT`），新进程无法启动（`NIXL_ERR_BACKEND`），而 Dynamo `/live` 仍报告正常。只要闪断时 worker 在运行，这种错位就会再次出现，所以 GID index 不能写死。
+
+`roce-gid-guard.yaml`（ConfigMap，挂载到两个 worker 的 `/opt/roce-gid-guard`）提供三个子命令：
+
+| 子命令 | 用途 | 行为 |
+|---|---|---|
+| `run CMD...` | worker 启动包装（DGD args） | 解析 `UCX_NET_DEVICES` 第一个设备（`mlx5_0:1`）中 index 最小的 RoCE v2 IPv4 GID，写入 `/tmp/roce-gid-guard.state`，导出 `UCX_IB_GID_INDEX` 后 `exec` vLLM。没有这样的 GID 时（链路断开）每 5 秒重试，最长 600 秒，超时退出 1，由 kubelet 按退避重启 |
+| `live` | liveness probe（替代原 `httpGet /live`，周期与阈值不变） | 启动时记录的 GID 条目连续 20 秒不存在或内容改变即失败，kubelet 重启容器，新进程重新解析；否则检查 `http://127.0.0.1:19191/live`。单次约 20 ms |
+| `status` | 只读巡检，`validate-roce.sh` 调用 | 打印当前 RoCE v2 IPv4 GID 与 worker 启动时使用的 GID；一致为 `RESULT: OK`，否则为 `MISMATCH` / `UNGUARDED` 并退出 1 |
+
+日常检查与排障：
+
+```bash
+for role in prefill decode; do
+  pod=$(kubectl get pod -n ai-serving \
+    -l "nvidia.com/dynamo-graph-deployment-name=qwen3-14b-pd,dynamo-role=$role" \
+    -o jsonpath='{.items[0].metadata.name}')
+  kubectl logs -n ai-serving "$pod" -c main | grep -m1 roce-gid-guard
+  kubectl exec -n ai-serving "$pod" -- sh /opt/roce-gid-guard/roce-gid-guard.sh status
+done
+kubectl get events -n ai-serving --field-selector reason=Unhealthy | grep roce-gid-guard
+```
+
+- 启动日志应有 `[roce-gid-guard] mlx5_0:1 RoCE v2 IPv4 GID index N (172.31.230.11x)`。两端的 N 不必相同，RoCE v2 按 IP 路由。
+- 网卡闪断后出现 `Liveness probe failed: [roce-gid-guard] FAIL ...` 事件并重启 worker 属于预期的自愈；重启后需等待模型重新加载（约数分钟），期间 DGD 不 Ready。若 worker 反复重启，先查宿主 `ip -br link show ens65np0`（node2 为 `ens65np1`）、`journalctl -k | grep mlx5`、`rdma link`，以及 `/sys/class/infiniband/mlx5_0/ports/1/gids/*` 中是否有 RoCE v2 IPv4 条目，问题在链路或地址而不在 worker。
+- 守护只修正 GID index，不处理链路长期中断、交换机 PFC/QoS 配置或 GPU 故障。
+- 停用守护：把 DGD 中两个 worker 的 args 恢复为 `ulimit -l unlimited && exec python3 -m dynamo.vllm ...`，liveness 恢复为 `httpGet /live`，`UCX_IB_GID_INDEX` 填写当前实际 index（不建议，下一次闪断会复现故障），然后删除 ConfigMap `roce-gid-guard`。
+
 [返回目录](#toc)
 
 <a id="problems-roadmap"></a>
@@ -1183,6 +1223,7 @@ pd-disaggregation/phase2/scripts/demo-phase2.sh --evidence "$validated_run"
 | 尚未迁移 CDI | legacy device injection 仍受 systemd/cgroup 风险影响 | 现有环境未由统一 CDI lifecycle 管理 | 不安装 GPU Operator 覆盖现有 stack；严格执行 maintenance canary | 在单节点验证 toolkit/device-plugin CDI，再分节点滚动，复测全部 GPU/RDMA workload |
 | NVCR 大层 401 | 普通 pull 在认证 realm 切换后重新下载 | 慢链路与短期 registry token/partial 处理 | 使用可恢复 pull 和 CX-7 OCI stream copy | 建内部 registry/cache，纳入镜像签名、SBOM 与预热流程 |
 | node4 CX-7 no-carrier | `ens65np1` 物理 link down | 任务前光模块/线缆/端口问题 | 当前 P/D/GDS 不依赖 node4 | 修复物理层后再做 MTU/PFC/RDMA/GDS 验收 |
+| RoCE 闪断后 GID index 漂移 | 2026-11-27 10:23 node1/node2 `mlx5_0` link down/up 后，RoCE v2 IPv4 GID 从 index 3 移到 4；写死 GID 3 的 Decode KV 传输全部失败，重建的 Decode 以 `NIXL_ERR_BACKEND` 反复重启，Qwen 在 10:23–18:18 不可用 | 闪断时运行中的 worker 仍引用旧 GID 条目，内核只能把重新加入的地址放到新 index；Dynamo `/live` 不检测 RDMA 可用性 | `roce-gid-guard`：启动时解析当前 GID，GID 失效 20 秒后由 liveness 重启 worker；`validate-roce.sh` 检查 `RESULT: OK` | 查明闪断原因（光模块/交换机端口日志）；为 KV 传输失败率增加告警 |
 | node3 时钟偏差 | node3 约比 node1 慢 2 分钟，跨节点日志时间线不直观 | NTP/chrony 未完全同步 | 证据同时记录 request UUID、角色和本地时间，不只靠 timestamp | 统一 chrony/NTP source 并监控 offset |
 | 单次性能不可外推 | 历史 near-40K 曾显示 4.893×，但该 run 存在半量 KV 问题，且未做并发、长稳、故障或统计分布 | Demo 是功能验证，不是生产 benchmark；历史 timing 不作为改进后结论 | 只展示通过 64-token 完整字节 Gate 的新 run，并明确 workload、cache hit 和限制 | 设计多 prompt/并发/容量/尾时延/命中率/故障注入的正式 benchmark |
 
@@ -1218,7 +1259,7 @@ pd-disaggregation/phase2/scripts/rollback-phase2.sh --execute
 
 脚本顺序：
 
-1. 应用 no-thinking template 和仓库当前 latest Phase 1 baseline DGD，等待 Prefill、Decode 与 DGD Ready。
+1. 应用 no-thinking template、`roce-gid-guard` ConfigMap 和仓库当前 latest Phase 1 baseline DGD（同样经守护启动 worker），等待 Prefill、Decode 与 DGD Ready。
 2. 在新 worker 中执行 NVML 与新 PyTorch CUDA context canary。
 3. 停 node1 NFS/RDMA client，再删除 node1↔node3 专用 ToS 和 Phase 2 units。
 4. node3 停 export/listener，确认无 client/open user 后卸载 `/dev/ram0` ext4、释放 `brd`，再删除 ToS 和 units。
@@ -1240,6 +1281,7 @@ Phase 2 没有 Nexus write，因此交换机 rollback 是 no-op；不得删除�
 ```bash
 kubectl delete -f pd-disaggregation/dynamo/qwen3-14b-pd.yaml
 kubectl delete -f pd-disaggregation/dynamo/qwen3-nothinking-chat-template.yaml
+kubectl delete -f pd-disaggregation/dynamo/roce-gid-guard.yaml
 kubectl delete -f pd-disaggregation/cilium/frontend-service-policy.yaml
 helm uninstall dynamo-platform -n dynamo-system
 kubectl delete -f pd-disaggregation/rdma/rdma-shared-device-plugin.yaml
@@ -1314,6 +1356,7 @@ modprobe -r nvidia_peermem
 |---|---|
 | Phase 0 topology / baseline | [phase0-summary.md](pd-disaggregation/discovery/phase0-summary.md) |
 | Phase 1 RoCE baseline、109.85 Gbit/s | [roce-baseline.md](pd-disaggregation/evidence/roce-baseline.md) |
+| 2026-11-27 RoCE 闪断后 GID 漂移与 `roce-gid-guard` 修复 | [roce-gid-shift-20261127.md](pd-disaggregation/evidence/roce-gid-shift-20261127.md) |
 | Phase 1 最终 P/D、GDR、40K、API/CNP | [phase1-final-validation.md](pd-disaggregation/evidence/phase1-final-validation.md) |
 | 企业可观测性 | [enterprise-observability.md](pd-disaggregation/evidence/enterprise-observability.md) |
 | NVCR 恢复下载 | [image-download-recovery.md](pd-disaggregation/evidence/image-download-recovery.md) |
